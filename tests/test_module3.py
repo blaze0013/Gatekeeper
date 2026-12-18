@@ -57,7 +57,7 @@ def test_attack_memory(tmp_path, monkeypatch) -> None:
         assert first["embedding"].shape == (384,) and embedder.call_count == 1
         repeat = keeper.scan(REWORDED, "repeat", force_l3=True)
         assert repeat["layer"] == "MEMORY" and repeat["decision"] == "BLOCK"
-        assert repeat["memory_hit"]["similarity"] >= 0.88 and embedder.call_count == 2
+        assert repeat["memory_hit"]["similarity"] >= 0.80 and embedder.call_count == 2
         assert repeat["latency_ms"]["l2"] is None and repeat["latency_ms"]["l3"] is None
         assert repeat["memory_hit"]["first_catch_ms"] == first["memory_write"]["first_catch_ms"]
         assert repeat["memory_hit"]["memory_hit_ms"] >= 0
