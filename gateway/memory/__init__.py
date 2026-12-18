@@ -1,0 +1,1 @@
+"""Persistent confirmed-attack memory."""

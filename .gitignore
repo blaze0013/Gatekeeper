@@ -4,3 +4,8 @@ _pycache__/
 __pycache__/
 .pytest_cache/
 node_modules/
+.cache/
+data/memory/*.npy
+data/memory/*.json
+data/memory/*.tmp
+.test-tmp/

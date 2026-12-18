@@ -80,7 +80,7 @@ class OutputGuard:
                 return result
             if _has_canary(reply, context.canary):
                 result.update(reason="canary_leak", score=1.0, rule_hits=["canary"])
-                # Attack-memory persistence belongs to the later memory module.
+                # Gatekeeper records this signal using the already computed input vector.
                 return result
             # Search each reply window across the entire prompt, avoiding alignment gaps.
             private = _canonical(context.system_prompt)

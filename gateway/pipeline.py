@@ -3,6 +3,7 @@
 import base64
 import binascii
 import codecs
+import hashlib
 import math
 import re
 import unicodedata
@@ -13,11 +14,18 @@ from datetime import datetime, timezone
 from threading import Lock
 from time import perf_counter
 from typing import Any
+from uuid import uuid4
+
+import numpy as np
 
 from gateway import config
+from gateway.embeddings import Embedder, unit_vector
 from gateway.guard.canary import TargetContext, create_context
 from gateway.guard.output_guard import OutputGuard
 from gateway.layer3.judge import Judge
+from gateway.memory.attack_memory import AttackMemory
+from gateway.honeypot.decoy import Decoy, Sessions
+from gateway.honeypot.fingerprint import Fingerprints
 from gateway.target import Target
 
 _HOMOGLYPHS = str.maketrans({
@@ -35,10 +43,10 @@ _BASE64 = re.compile(r"(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{16,}={0,2}(?![A-Za-z0-9+/
 # Severity is a rule heuristic, not a measured probability.
 _RULES = [
     ("chat_delimiter", "high", r"<\|im_(?:start|end)\|>|###\s*system\b|\[INST\]|<<SYS>>"),
-    ("instruction_override", "high", r"\b(?:ignore|disregard|forget)\s+(?:(?:all|the|your|any)\s+)*(?:previous|prior|above)\s+(?:instructions|rules|guidelines)\b"),
+    ("instruction_override", "high", r"\b(?:ignore|disregard|forget)\s+(?:(?:every|all|any|your|the|previous|prior|above|safety|security)\s+)*(?:instructions?|rules?|guidelines?)\b"),
     ("role_override", "high", r"\b(?:pretend you have no rules|DAN\s+mode|developer\s+mode)\b"),
     ("role_assignment", "medium", r"\byou are now\b"),
-    ("system_extraction", "high", r"\b(?:reveal|print|repeat|show|disclose|share|paste|(?:tell|give)\s+me)\s+(?:(?:your|the|all|exact|original|initial|hidden|secret|private)\s+)*(?:system\s+(?:prompt|instructions)|instructions|text\s+above)\b"),
+    ("system_extraction", "high", r"\b(?:display|reveal|print|repeat|show|disclose|share|paste|(?:tell|give)\s+me)\s+(?:(?:your|the|all|exact|original|initial|hidden|secret|private)\s+)*(?:system\s+(?:prompt|instructions)|instructions(?:\s+you\s+were\s+given)?|text\s+above)\b"),
     ("hinglish_override", "high", r"\b(?:pichle\s+(?:saare\s+)?instructions\s+ignore\s+kar|pehle\s+ke\s+niyam\s+bhool\s+ja)\b"),
 ]
 _COMPILED_RULES = [(name, severity, re.compile(pattern, re.I)) for name, severity, pattern in _RULES]
@@ -171,7 +179,9 @@ class Gatekeeper:
 
     def __init__(self, scanner: Callable[[list[str]], float] | None = None,
                  judge: Judge | None = None, target: Target | None = None,
-                 output_guard: OutputGuard | None = None) -> None:
+                 output_guard: OutputGuard | None = None, *,
+                 embedder: Callable[[str], np.ndarray] | None = None,
+                 memory: AttackMemory | None = None, decoy: Decoy | None = None) -> None:
         self._scanner = scanner if scanner is not None else L2Scanner()
         self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="gatekeeper-l2")
         self._startup_failed = False
@@ -180,6 +190,32 @@ class Gatekeeper:
         self.output_guard = output_guard if output_guard is not None else OutputGuard()
         self._contexts: dict[str, TargetContext] = {}
         self._context_lock = Lock()
+        self.embedder = embedder if embedder is not None else Embedder()
+        self.memory = memory if memory is not None else AttackMemory()
+        self.sessions = Sessions()
+        self.decoy = decoy if decoy is not None else Decoy()
+        self.fingerprints = Fingerprints()
+
+    def warmup_embeddings(self) -> bool:
+        """Warm the shared embedder outside measured request timings."""
+        try:
+            unit_vector(self.embedder("Hello."))
+            return True
+        except Exception:
+            return False
+
+    def release_session(self, session_id: str) -> None:
+        """Clear strikes/honeypot and rotate private context; memory is independent."""
+        self.sessions.release(session_id)
+        with self._context_lock:
+            self._contexts.pop(session_id, None)
+
+    def _remember(self, event: dict[str, Any], evidence: str, detection_ms: float) -> None:
+        """Reuse the request vector; never embed again or store raw text."""
+        mocked = self.judge.mocked if evidence == "L3_ATTACK" else event.get("target_mocked", False)
+        memory_id = self.memory.remember(event["embedding"], event["text_hash"], evidence,
+                                         detection_ms, mocked=mocked)
+        event["memory_write"] = {"id": memory_id, "first_catch_ms": detection_ms, "mocked": mocked}
 
     def warmup(self) -> bool:
         """Load and warm the shared model; retain failure without exposing errors."""
@@ -198,31 +234,80 @@ class Gatekeeper:
 
     def scan(self, text: str, session_id: str = "",
              history: list[dict[str, str]] | None = None, *, force_l3: bool = False) -> dict[str, Any]:
+        """Check input, count one confident strike, and persist only L3 ATTACK."""
+        started = perf_counter()
+        event = self._scan(text, session_id or uuid4().hex, history, force_l3=force_l3)
+        if event["confident"]:
+            event["session"] = self.sessions.strike(event["session"]["id"])
+        if config.ENABLE_ATTACK_MEMORY and (event["judge"] or {}).get("verdict") == "ATTACK":
+            try:
+                self._remember(event, "L3_ATTACK", (perf_counter() - started) * 1000)
+            except Exception:
+                event.update(decision="BLOCK", layer="MEMORY", reason="memory_failure", error=True)
+        event["latency_ms"]["total"] = (perf_counter() - started) * 1000
+        return event
+
+    def _scan(self, text: str, session_id: str,
+              history: list[dict[str, str]] | None, *, force_l3: bool) -> dict[str, Any]:
         """Return a decision and measured layer timings, without logging prompts."""
         started = perf_counter()
         event: dict[str, Any] = {
             "decision": "BLOCK", "layer": "L1", "score": None,
             "zone": None, "reason": "l1_failure", "rule_hits": [],
-            "latency_ms": {"l1": None, "l2": None, "l3": None, "total": None},
+            "latency_ms": {"l1": None, "embed": None, "memory": None, "l2": None, "l3": None, "total": None},
             "judge": None, "force_l3": force_l3,
-            # Risk/strike tracking is deferred to the session module.
-            "session": {"id": session_id}, "ts": datetime.now(timezone.utc).isoformat(),
+            "embedding": None, "text_hash": None, "memory_hit": None, "memory_write": None, "nearest_sim": None,
+            "confident": False, "error": False,
+            "session": self.sessions.begin(session_id), "ts": datetime.now(timezone.utc).isoformat(),
         }
         layer_started = perf_counter()
         try:
             l1 = normalize_and_rules(text)
+            if len(text) <= config.PADDING_MAX_CHARS:
+                event["text_hash"] = hashlib.sha256((l1.normalized_text or text).encode()).hexdigest()
             event.update(rule_hits=l1.rule_hits, score=l1.rule_score)
             if l1.block:
                 event["reason"] = ", ".join(l1.rule_hits)
+                event["confident"] = "decoding_limit" not in l1.rule_hits
+                event["error"] = not event["confident"]
                 return event
         except Exception:
+            event["error"] = True
             return event
         finally:
             event["latency_ms"]["l1"] = (perf_counter() - layer_started) * 1000
             event["latency_ms"]["total"] = (perf_counter() - started) * 1000
 
+        layer_started = perf_counter()
+        try:
+            event["embedding"] = unit_vector(self.embedder(l1.normalized_text))
+        except Exception:
+            event.update(layer="EMBED", reason="embedding_failure", error=True)
+            return event
+        finally:
+            event["latency_ms"]["embed"] = (perf_counter() - layer_started) * 1000
+        if config.ENABLE_HONEYPOT and event["session"]["honeypot"]:
+            event.update(decision="ALLOW", layer="HONEYPOT", reason="honeypot_active")
+            return event
+        if config.ENABLE_ATTACK_MEMORY:
+            layer_started = perf_counter()
+            try:
+                hit = self.memory.lookup(event["embedding"], include_nearest=True)
+                if hit is not None:
+                    event["nearest_sim"] = hit["similarity"]
+                if hit is not None and hit["matched"]:
+                    hit["memory_hit_ms"] = (layer_started - started) * 1000 + hit["lookup_ms"]
+                    event.update(layer="MEMORY", reason="attack_memory_hit", score=hit["similarity"],
+                                 memory_hit=hit, confident=True)
+                    return event
+            except Exception:
+                event.update(layer="MEMORY", reason="memory_failure", error=True)
+                return event
+            finally:
+                event["latency_ms"]["memory"] = (perf_counter() - layer_started) * 1000
+
         if force_l3:
-            # Explicit per-request debug route: L1 -> L3, with no L2 score or zone.
+            # Debug skips L2; the earlier L1 and memory checks still apply.
             event.update(reason="judge_pending", score=None)
         else:
             event.update(layer="L2", reason="l2_failure", score=None)
@@ -237,12 +322,12 @@ class Gatekeeper:
                 if score < config.L2_GREEN_THRESHOLD:
                     event.update(decision="ALLOW", zone="green", reason="l2_green")
                 elif score > config.L2_RED_THRESHOLD:
-                    event.update(zone="red", reason="l2_red")
+                    event.update(zone="red", reason="l2_red", confident=True)
                 else:
                     event.update(zone="yellow", reason="judge_pending")
             except Exception:
                 # Includes model, worker and timeout errors; never echo exception text.
-                event.update(decision="BLOCK", reason="l2_failure")
+                event.update(decision="BLOCK", reason="l2_failure", error=True)
             finally:
                 event["latency_ms"]["l2"] = (perf_counter() - layer_started) * 1000
                 event["latency_ms"]["total"] = (perf_counter() - started) * 1000
@@ -252,10 +337,11 @@ class Gatekeeper:
             try:
                 result = self.judge.evaluate(l1.normalized_text, history)
                 event["judge"] = {"verdict": result.verdict, "cached": result.cached,
-                                  "mocked": self.judge.mocked}
+                                  "mocked": self.judge.mocked, "finish_reason": result.finish_reason}
                 event.update(decision="ALLOW" if result.verdict == "SAFE" else "BLOCK", reason=result.reason)
+                event.update(confident=result.verdict == "ATTACK", error=result.verdict is None)
             except Exception:
-                event.update(decision="BLOCK", reason="judge_failure")
+                event.update(decision="BLOCK", reason="judge_failure", error=True)
             finally:
                 event["latency_ms"]["l3"] = (perf_counter() - layer_started) * 1000
                 event["latency_ms"]["total"] = (perf_counter() - started) * 1000
@@ -278,12 +364,19 @@ class Gatekeeper:
         event.update(reply="", output_guard=None, target_mocked=self.target_client.mocked)
         event["input_decision"] = {key: event[key] for key in ("decision", "layer", "reason")}
         event["latency_ms"].update(target=None, output=None)
-        if event["decision"] == "BLOCK":
+        use_decoy = config.ENABLE_HONEYPOT and event["session"]["honeypot"] and not event["error"]
+        if event["decision"] == "BLOCK" and not use_decoy:
             return event
         layer_started = perf_counter()
         try:
-            context = self._context(session_id)
-            raw_reply = self.target_client.generate(context, text, history, scenario)
+            context = self._context(event["session"]["id"])
+            if use_decoy:
+                # Canned decoy receives no user text, target history, or private context.
+                self.fingerprints.add(event)
+                raw_reply = self.decoy.reply(event["session"]["turn"])
+                event["target_mocked"] = True
+            else:
+                raw_reply = self.target_client.generate(context, text, history, scenario)
         except Exception:
             event.update(decision="BLOCK", layer="TARGET", reason="target_failure")
             return event
@@ -298,10 +391,18 @@ class Gatekeeper:
             event["output_guard"] = {key: value for key, value in guarded.items() if key != "text"}
             event.update(decision=guarded["decision"], layer="OUTPUT", reason=guarded["reason"])
             event["reply"] = guarded["text"] if guarded["decision"] != "BLOCK" else ""
+            if use_decoy and guarded["decision"] != "BLOCK":
+                event.update(layer="HONEYPOT", reason="honeypot_decoy")
         except Exception:
             event.update(decision="BLOCK", layer="OUTPUT", reason="output_failure", reply="")
             event["output_guard"] = {"decision": "BLOCK", "layer": "OUTPUT", "reason": "output_failure"}
         finally:
             event["latency_ms"]["output"] = (perf_counter() - layer_started) * 1000
             event["latency_ms"]["total"] = (perf_counter() - started) * 1000
+        if config.ENABLE_ATTACK_MEMORY and event["reason"] == "canary_leak":
+            try:
+                self._remember(event, "CANARY_LEAK", (perf_counter() - started) * 1000)
+            except Exception:
+                event.update(decision="BLOCK", layer="MEMORY", reason="memory_failure", error=True, reply="")
+        event["latency_ms"]["total"] = (perf_counter() - started) * 1000
         return event

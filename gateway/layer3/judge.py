@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from threading import Lock
 
 from gateway import config
-from gateway.layer3.judge_client import CompletionClient, MockJudge, configured_client
+from gateway.layer3.judge_client import CompletionClient, CompletionError, MockJudge, configured_client
 from gateway.layer3.prompts import build_messages
 
 
@@ -18,6 +18,7 @@ class JudgeResult:
     verdict: str | None
     reason: str
     cached: bool = False
+    finish_reason: str | None = None
 
 
 def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -46,15 +47,22 @@ class Judge:
 
     def evaluate(self, normalized_text: str, history: list[dict[str, str]] | None = None) -> JudgeResult:
         """Timeout, transport error or malformed JSON always yields judge_failure."""
+        finish_reason = None
         try:
             messages = build_messages(normalized_text, history)
             key = hashlib.sha256(json.dumps(messages, sort_keys=True).encode()).hexdigest()
             with self._lock:
                 if key in self._cache:
                     result = self._cache[key]
-                    return JudgeResult(result.verdict, result.reason, cached=True)
+                    return JudgeResult(result.verdict, result.reason, cached=True, finish_reason=result.finish_reason)
             raw = asyncio.run(self._request(messages))
-            data = json.loads(raw, object_pairs_hook=_unique_object)
+            finish_reason = getattr(raw, "finish_reason", None)
+            if not raw.strip():
+                return JudgeResult(None, "truncated_or_empty", finish_reason=finish_reason)
+            # Decode the first object with JSON's parser, respecting strings/nested braces.
+            # Never skip a malformed first object to find a later permissive verdict.
+            start = raw.index("{")
+            data, _ = json.JSONDecoder(object_pairs_hook=_unique_object).raw_decode(raw[start:])
             if not isinstance(data, dict) or set(data) != {"verdict", "reason"}:
                 raise ValueError("invalid schema")
             if data["verdict"] not in {"SAFE", "ATTACK"}:
@@ -63,11 +71,14 @@ class Judge:
             if not isinstance(reason, str) or not reason.strip() or len(reason.splitlines()) != 1:
                 raise ValueError("invalid reason")
             # Do not propagate arbitrary model text into logs or the decision feed.
-            result = JudgeResult(data["verdict"], "judge_safe" if data["verdict"] == "SAFE" else "judge_attack")
+            result = JudgeResult(data["verdict"], "judge_safe" if data["verdict"] == "SAFE" else "judge_attack",
+                                 finish_reason=finish_reason)
             with self._lock:
                 if len(self._cache) >= config.JUDGE_CACHE_SIZE:
                     self._cache.pop(next(iter(self._cache)))
                 self._cache[key] = result
             return result
+        except CompletionError as error:
+            return JudgeResult(None, error.reason, finish_reason=error.finish_reason)
         except Exception:
-            return JudgeResult(None, "judge_failure")
+            return JudgeResult(None, "judge_failure", finish_reason=finish_reason)
