@@ -38,6 +38,11 @@ class Judge:
         self._cache: dict[str, JudgeResult] = {}
         self._lock = Lock()
 
+    def clear_cache(self) -> None:
+        """Clear cached L3 verdicts so a reset forces fresh judge evaluation."""
+        with self._lock:
+            self._cache.clear()
+
     async def _request(self, messages: list[dict[str, str]]) -> str:
         """Bound the full asynchronous operation, including response reading."""
         return await asyncio.wait_for(self.client.complete(

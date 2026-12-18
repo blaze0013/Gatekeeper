@@ -213,9 +213,11 @@ class Gatekeeper:
     def _remember(self, event: dict[str, Any], evidence: str, detection_ms: float) -> None:
         """Reuse the request vector; never embed again or store raw text."""
         mocked = self.judge.mocked if evidence == "L3_ATTACK" else event.get("target_mocked", False)
+        judge_cached = bool((event.get("judge") or {}).get("cached", False)) if evidence == "L3_ATTACK" else False
         memory_id = self.memory.remember(event["embedding"], event["text_hash"], evidence,
-                                         detection_ms, mocked=mocked)
-        event["memory_write"] = {"id": memory_id, "first_catch_ms": detection_ms, "mocked": mocked}
+                                         detection_ms, mocked=mocked, judge_cached=judge_cached)
+        event["memory_write"] = {"id": memory_id, "first_catch_ms": detection_ms,
+                                 "mocked": mocked, "judge_cached": judge_cached}
 
     def warmup(self) -> bool:
         """Load and warm the shared model; retain failure without exposing errors."""

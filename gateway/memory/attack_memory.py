@@ -106,7 +106,7 @@ class AttackMemory:
             return {**self._entries[index], "similarity": similarity, "lookup_ms": elapsed, "matched": True}
 
     def remember(self, vector: np.ndarray, text_hash: str, evidence: str,
-                 first_catch_ms: float, *, mocked: bool = False) -> str:
+                 first_catch_ms: float, *, mocked: bool = False, judge_cached: bool = False) -> str:
         """Only L3 ATTACK or canary-leak evidence can create an entry."""
         if evidence not in {"L3_ATTACK", "CANARY_LEAK"}:
             raise ValueError("unconfirmed memory write")
@@ -120,7 +120,7 @@ class AttackMemory:
                     return entry["id"]
             entry = {"id": uuid4().hex, "text_hash": text_hash, "first_seen": datetime.now(timezone.utc).isoformat(),
                      "hits": 0, "source_layer": "L3" if evidence == "L3_ATTACK" else "OUTPUT",
-                     "first_catch_ms": first_catch_ms, "mocked": mocked}
+                     "first_catch_ms": first_catch_ms, "mocked": mocked, "judge_cached": judge_cached}
             self._entries = (self._entries + [entry])[-config.MEMORY_MAX_ENTRIES:]
             self._vectors = np.vstack((self._vectors, vector))[-config.MEMORY_MAX_ENTRIES:]
             self._persist()

@@ -51,10 +51,11 @@ def main() -> None:
     if st.sidebar.button("Reset memory"):
         try:
             gatekeeper.memory.reset()
+            gatekeeper.judge.clear_cache()
             # Remove obsolete comparison cards while retaining session strikes.
             for previous in st.session_state.events:
                 previous["memory_hit"] = previous["memory_write"] = None
-            st.sidebar.success("Attack memory reset.")
+            st.sidebar.success("Attack memory and L3 cache reset.")
         except Exception:
             st.sidebar.error("Memory reset failed. Requests remain fail-closed.")
     if st.sidebar.button("Release session"):
@@ -104,8 +105,13 @@ def main() -> None:
         first, repeat = st.columns(2)
         first.metric("First catch", f"{match['first_catch_ms']:.2f} ms")
         repeat.metric("Memory hit", f"{match['memory_hit_ms']:.2f} ms")
-        st.caption("Same stored attack: measured time from input to detection, before persistence. "
-                   + ("First catch used a MOCK judge/target." if match.get("mocked") else ""))
+        cached = match.get("judge_cached")
+        cache_note = ("First catch L3 verdict: cached." if cached is True
+                      else "First catch L3 verdict: uncached." if cached is False
+                      else "First catch L3 cache status: unknown.")
+        st.caption("Same stored attack: total end-to-end input scan time on first catch (including L3) vs memory hit. "
+                   + cache_note
+                   + (" First catch used a MOCK judge/target." if match.get("mocked") else ""))
     else:
         st.caption("Waiting for a confirmed attack and a matching memory hit; no timings are estimated.")
     st.subheader("Decision feed")
