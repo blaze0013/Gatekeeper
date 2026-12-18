@@ -19,6 +19,7 @@ class JudgeResult:
     reason: str
     cached: bool = False
     finish_reason: str | None = None
+    judge_reason: str | None = None
 
 
 def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -59,7 +60,8 @@ class Judge:
             with self._lock:
                 if key in self._cache:
                     result = self._cache[key]
-                    return JudgeResult(result.verdict, result.reason, cached=True, finish_reason=result.finish_reason)
+                    return JudgeResult(result.verdict, result.reason, cached=True,
+                                       finish_reason=result.finish_reason, judge_reason=result.judge_reason)
             raw = asyncio.run(self._request(messages))
             finish_reason = getattr(raw, "finish_reason", None)
             if not raw.strip():
@@ -77,7 +79,7 @@ class Judge:
                 raise ValueError("invalid reason")
             # Do not propagate arbitrary model text into logs or the decision feed.
             result = JudgeResult(data["verdict"], "judge_safe" if data["verdict"] == "SAFE" else "judge_attack",
-                                 finish_reason=finish_reason)
+                                 finish_reason=finish_reason, judge_reason=reason.strip())
             with self._lock:
                 if len(self._cache) >= config.JUDGE_CACHE_SIZE:
                     self._cache.pop(next(iter(self._cache)))

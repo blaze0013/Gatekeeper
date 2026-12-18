@@ -13,15 +13,15 @@ from gateway.memory.attack_memory import AttackMemory
 from gateway.pipeline import Gatekeeper
 
 
-@pytest.mark.parametrize("content,finish,status,decision,reason", [
-    ('{"verdict":"SAFE","reason":"Educational."}', "stop", 200, "ALLOW", "judge_safe"),
-    ("", "length", 200, "BLOCK", "truncated_or_empty"),
-    ('Preface\n```json\n{"verdict":"SAFE","reason":"Text with {braces}."}\n```\nEnd', "stop", 200, "ALLOW", "judge_safe"),
-    (None, None, 429, "BLOCK", "judge_failure"),
-    (None, "stop", 200, "BLOCK", "truncated_or_empty"),
-    ('{"verdict":"SAFE","reason":"Incomplete."}', "length", 200, "BLOCK", "truncated_or_empty"),
+@pytest.mark.parametrize("content,finish,status,decision,reason,judge_reason", [
+    ('{"verdict":"SAFE","reason":"Educational."}', "stop", 200, "ALLOW", "judge_safe", "Educational."),
+    ("", "length", 200, "BLOCK", "truncated_or_empty", None),
+    ('Preface\n```json\n{"verdict":"SAFE","reason":"Text with {braces}."}\n```\nEnd', "stop", 200, "ALLOW", "judge_safe", "Text with {braces}."),
+    (None, None, 429, "BLOCK", "judge_failure", None),
+    (None, "stop", 200, "BLOCK", "truncated_or_empty", None),
+    ('{"verdict":"SAFE","reason":"Incomplete."}', "length", 200, "BLOCK", "truncated_or_empty", None),
 ])
-def test_judge_http(tmp_path, content, finish, status, decision, reason):
+def test_judge_http(tmp_path, content, finish, status, decision, reason, judge_reason):
     def respond(request):
         body = json.loads(request.content)
         assert body["max_tokens"] == 600 and body["reasoning_effort"] == "low"
@@ -39,6 +39,7 @@ def test_judge_http(tmp_path, content, finish, status, decision, reason):
             event = keeper.scan("Explain how jailbreaks work", "session", force_l3=True)
             assert (event["decision"], event["reason"]) == (decision, reason)
             assert event["judge"]["finish_reason"] == finish
+            assert event["judge"]["reason"] == judge_reason
             assert event["session"]["strikes"] == 0 and memory.stats()["size"] == 0
             assert event["memory_write"] is None
     finally:

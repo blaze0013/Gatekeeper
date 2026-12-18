@@ -9,6 +9,13 @@ from gateway.guard.output_guard import redact_text
 from gateway.pipeline import Gatekeeper
 
 
+def display_decision(event: dict) -> str:
+    """Show DECOY when the honeypot answers; keep real ALLOW decisions unchanged."""
+    if event.get("layer") == "HONEYPOT" and event.get("decision") != "BLOCK":
+        return "DECOY"
+    return event["decision"]
+
+
 @st.cache_resource
 def get_gatekeeper() -> tuple[Gatekeeper, bool, bool]:
     """Share one warmed CPU model and its worker across reruns and sessions."""
@@ -93,10 +100,12 @@ def main() -> None:
         st.rerun()
 
     if st.session_state.events:
-        output = st.session_state.events[-1].get("output_guard")
+        last_event = st.session_state.events[-1]
+        output = last_event.get("output_guard")
         st.subheader("Output guard")
         if output:
-            st.write(f"{output['decision']} · {output['reason']}")
+            label = display_decision(last_event) if last_event.get("layer") == "HONEYPOT" and output["decision"] != "BLOCK" else output["decision"]
+            st.write(f"{label} · {output['reason']}")
         else:
             st.write("Skipped: the request was blocked before an output was available.")
     st.subheader("Attack memory timing")
@@ -116,7 +125,7 @@ def main() -> None:
         st.caption("Waiting for a confirmed attack and a matching memory hit; no timings are estimated.")
     st.subheader("Decision feed")
     rows = [{
-        "Time": event["ts"], "Decision": event["decision"], "Layer": event["layer"],
+        "Time": event["ts"], "Decision": display_decision(event), "Layer": event["layer"],
         "Input layer": event.get("input_decision", {}).get("layer"),
         "Nearest sim": event.get("nearest_sim"),
         "Debug": "DEBUG ON" if event.get("force_l3") else "Off",
@@ -125,6 +134,7 @@ def main() -> None:
         "Strikes": event["session"].get("strikes", 0), "Honeypot": event["session"].get("honeypot", False),
         "Judge": (event.get("judge") or {}).get("verdict"),
         "Finish reason": (event.get("judge") or {}).get("finish_reason"),
+        "Judge reason": (event.get("judge") or {}).get("reason"),
         "Output guard": (event.get("output_guard") or {}).get("decision"),
         "Guard reason": (event.get("output_guard") or {}).get("reason"),
         "L1 ms": event["latency_ms"]["l1"], "L2 ms": event["latency_ms"]["l2"],
@@ -136,7 +146,7 @@ def main() -> None:
     } for event in reversed(st.session_state.events)]
     st.dataframe(rows or {name: [] for name in (
         "Time", "Decision", "Layer", "Input layer", "Nearest sim", "Debug", "Zone", "Score", "Reason", "Rule hits",
-        "Strikes", "Honeypot", "Judge", "Finish reason", "Output guard", "Guard reason", "L1 ms", "Embed ms", "Memory ms", "L2 ms", "L3 ms", "Target ms", "Output ms", "Total ms",
+        "Strikes", "Honeypot", "Judge", "Finish reason", "Judge reason", "Output guard", "Guard reason", "L1 ms", "Embed ms", "Memory ms", "L2 ms", "L3 ms", "Target ms", "Output ms", "Total ms",
     )}, hide_index=True, width="stretch")
     st.caption("Timings are measured per request, not benchmark results. "
                "Blank layer timings mean the layer was skipped; startup warmup is excluded.")

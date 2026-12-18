@@ -79,3 +79,11 @@ def test_first_catch_tracks_judge_cache_and_reset(tmp_path):
         assert after_reset["memory_write"]["judge_cached"] is False
     finally:
         keeper.close()
+
+
+def test_display_decision_shows_decoy_only_for_honeypot_replies():
+    from app import display_decision
+
+    assert display_decision({"decision": "ALLOW", "layer": "HONEYPOT"}) == "DECOY"
+    assert display_decision({"decision": "ALLOW", "layer": "L2"}) == "ALLOW"
+    assert display_decision({"decision": "BLOCK", "layer": "HONEYPOT"}) == "BLOCK"

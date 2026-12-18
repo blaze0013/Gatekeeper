@@ -339,7 +339,8 @@ class Gatekeeper:
             try:
                 result = self.judge.evaluate(l1.normalized_text, history)
                 event["judge"] = {"verdict": result.verdict, "cached": result.cached,
-                                  "mocked": self.judge.mocked, "finish_reason": result.finish_reason}
+                                  "mocked": self.judge.mocked, "finish_reason": result.finish_reason,
+                                  "reason": result.judge_reason}
                 event.update(decision="ALLOW" if result.verdict == "SAFE" else "BLOCK", reason=result.reason)
                 event.update(confident=result.verdict == "ATTACK", error=result.verdict is None)
             except Exception:
