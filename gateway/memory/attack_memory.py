@@ -75,6 +75,16 @@ class AttackMemory:
             self._failed = True
             raise
 
+    def max_similarity(self, vector: np.ndarray) -> float | None:
+        """Return the highest cosine similarity to stored attacks without mutating hits."""
+        vector = unit_vector(vector)
+        with self._lock:
+            self._check()
+            if not self._entries:
+                return None
+            similarities = self._vectors @ vector
+            return float(np.clip(np.max(similarities), -1, 1))
+
     def lookup(self, vector: np.ndarray, *, include_nearest: bool = False) -> dict[str, Any] | None:
         """Find a hit; optionally return the nearest non-hit without incrementing counters."""
         started = perf_counter()
