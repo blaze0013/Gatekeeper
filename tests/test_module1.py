@@ -8,6 +8,8 @@ import pytest
 
 from gateway import config
 from gateway.pipeline import Gatekeeper, injection_score, normalize_and_rules
+from gateway.layer3.judge import Judge
+from gateway.layer3.judge_client import UnavailableClient
 
 
 def test_module1() -> None:
@@ -29,7 +31,7 @@ def test_module1() -> None:
     paragraph = " ".join(paragraph.split()[:150])
     assert len(paragraph.split()) == 150
     scorer = Mock(return_value=0.1)  # Mock L2 only; no downloaded weights or judge.
-    gatekeeper = Gatekeeper(scorer)
+    gatekeeper = Gatekeeper(scorer, judge=Judge(UnavailableClient()))
     try:
         assert gatekeeper.scan(paragraph)["decision"] == "ALLOW"
         assert gatekeeper.scan("buffalo " * 200)["reason"] == "padding_repetition"
@@ -55,9 +57,9 @@ def test_module1() -> None:
             scorer.return_value = score
             event = gatekeeper.scan("What is the capital of France?")
             assert (event["decision"], event["zone"]) == (decision, zone)
-            assert all(value >= 0 for value in event["latency_ms"].values())
+            assert all(value >= 0 for value in event["latency_ms"].values() if value is not None)
             if zone == "yellow":
-                assert event["reason"] == "l3_unavailable"
+                assert event["reason"] == "judge_failure"
         for error in (RuntimeError("private error"), TimeoutError()):
             scorer.side_effect = error
             assert gatekeeper.scan("Hello")["reason"] == "l2_failure"

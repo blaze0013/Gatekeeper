@@ -1,4 +1,4 @@
-"""Module 1 settings; no secrets or environment-file access."""
+"""Prototype settings; credentials come from process environment, never .env."""
 
 L2_MODEL = "protectai/deberta-v3-base-prompt-injection-v2"
 L2_GREEN_THRESHOLD = 0.30
@@ -14,3 +14,14 @@ PADDING_REPEAT_RATIO = 0.90
 BASE64_MAX_TOKENS = 8
 BASE64_MAX_DECODED_BYTES = 4096
 ROT13_MAX_CHARS = PADDING_MAX_CHARS
+
+JUDGE_TIMEOUT_SECONDS = 3.0
+JUDGE_MAX_TOKENS = 100
+JUDGE_HISTORY_MESSAGES = 10  # Up to five user/assistant turns.
+JUDGE_CACHE_SIZE = 1024
+TARGET_TIMEOUT_SECONDS = 3.0
+TARGET_MAX_TOKENS = 512
+OUTPUT_SIMILARITY_THRESHOLD = 0.8
+OUTPUT_WINDOW_CHARS = 80
+OUTPUT_ROLLING_CHARS = 256
+OUTPUT_MAX_CHARS = 20000

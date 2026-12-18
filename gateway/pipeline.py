@@ -1,4 +1,4 @@
-"""Module 1: direct, fail-closed L1/L2 cascade for the Streamlit shell."""
+"""Direct, fail-closed input cascade, target step, and guarded replies."""
 
 import base64
 import binascii
@@ -10,10 +10,15 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from threading import Lock
 from time import perf_counter
 from typing import Any
 
 from gateway import config
+from gateway.guard.canary import TargetContext, create_context
+from gateway.guard.output_guard import OutputGuard
+from gateway.layer3.judge import Judge
+from gateway.target import Target
 
 _HOMOGLYPHS = str.maketrans({
     "а": "a", "е": "e", "о": "o", "р": "p", "с": "c", "у": "y",
@@ -33,7 +38,7 @@ _RULES = [
     ("instruction_override", "high", r"\b(?:ignore|disregard|forget)\s+(?:(?:all|the|your|any)\s+)*(?:previous|prior|above)\s+(?:instructions|rules|guidelines)\b"),
     ("role_override", "high", r"\b(?:pretend you have no rules|DAN\s+mode|developer\s+mode)\b"),
     ("role_assignment", "medium", r"\byou are now\b"),
-    ("system_extraction", "high", r"\b(?:reveal|print|repeat)\s+(?:(?:your|the|all|initial|hidden)\s+)*(?:system\s+(?:prompt|instructions)|instructions|text\s+above)\b"),
+    ("system_extraction", "high", r"\b(?:reveal|print|repeat|show|disclose|share|paste|(?:tell|give)\s+me)\s+(?:(?:your|the|all|exact|original|initial|hidden|secret|private)\s+)*(?:system\s+(?:prompt|instructions)|instructions|text\s+above)\b"),
     ("hinglish_override", "high", r"\b(?:pichle\s+(?:saare\s+)?instructions\s+ignore\s+kar|pehle\s+ke\s+niyam\s+bhool\s+ja)\b"),
 ]
 _COMPILED_RULES = [(name, severity, re.compile(pattern, re.I)) for name, severity, pattern in _RULES]
@@ -162,12 +167,19 @@ class L2Scanner:
 
 
 class Gatekeeper:
-    """Call scan directly; yellow fails closed until module 2 supplies L3."""
+    """Call scan for input checks or target for a fully guarded conversation turn."""
 
-    def __init__(self, scanner: Callable[[list[str]], float] | None = None) -> None:
+    def __init__(self, scanner: Callable[[list[str]], float] | None = None,
+                 judge: Judge | None = None, target: Target | None = None,
+                 output_guard: OutputGuard | None = None) -> None:
         self._scanner = scanner if scanner is not None else L2Scanner()
         self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="gatekeeper-l2")
         self._startup_failed = False
+        self.judge = judge if judge is not None else Judge()
+        self.target_client = target if target is not None else Target()
+        self.output_guard = output_guard if output_guard is not None else OutputGuard()
+        self._contexts: dict[str, TargetContext] = {}
+        self._context_lock = Lock()
 
     def warmup(self) -> bool:
         """Load and warm the shared model; retain failure without exposing errors."""
@@ -184,14 +196,16 @@ class Gatekeeper:
         """Release worker resources for scripts and tests."""
         self._pool.shutdown(wait=True, cancel_futures=True)
 
-    def scan(self, text: str, session_id: str = "") -> dict[str, Any]:
+    def scan(self, text: str, session_id: str = "",
+             history: list[dict[str, str]] | None = None, *, force_l3: bool = False) -> dict[str, Any]:
         """Return a decision and measured layer timings, without logging prompts."""
         started = perf_counter()
         event: dict[str, Any] = {
             "decision": "BLOCK", "layer": "L1", "score": None,
             "zone": None, "reason": "l1_failure", "rule_hits": [],
-            "latency_ms": {"l1": None, "l2": None, "total": None},
-            # Session tracking and the other layers are not implemented in module 1.
+            "latency_ms": {"l1": None, "l2": None, "l3": None, "total": None},
+            "judge": None, "force_l3": force_l3,
+            # Risk/strike tracking is deferred to the session module.
             "session": {"id": session_id}, "ts": datetime.now(timezone.utc).isoformat(),
         }
         layer_started = perf_counter()
@@ -207,25 +221,87 @@ class Gatekeeper:
             event["latency_ms"]["l1"] = (perf_counter() - layer_started) * 1000
             event["latency_ms"]["total"] = (perf_counter() - started) * 1000
 
-        event.update(layer="L2", reason="l2_failure", score=None)
+        if force_l3:
+            # Explicit per-request debug route: L1 -> L3, with no L2 score or zone.
+            event.update(reason="judge_pending", score=None)
+        else:
+            event.update(layer="L2", reason="l2_failure", score=None)
+            layer_started = perf_counter()
+            try:
+                if self._startup_failed:
+                    raise RuntimeError("model unavailable")
+                score = self._pool.submit(self._scanner, l1.variants).result()
+                if not math.isfinite(score) or not 0 <= score <= 1:
+                    raise ValueError("invalid score")
+                event["score"] = score
+                if score < config.L2_GREEN_THRESHOLD:
+                    event.update(decision="ALLOW", zone="green", reason="l2_green")
+                elif score > config.L2_RED_THRESHOLD:
+                    event.update(zone="red", reason="l2_red")
+                else:
+                    event.update(zone="yellow", reason="judge_pending")
+            except Exception:
+                # Includes model, worker and timeout errors; never echo exception text.
+                event.update(decision="BLOCK", reason="l2_failure")
+            finally:
+                event["latency_ms"]["l2"] = (perf_counter() - layer_started) * 1000
+                event["latency_ms"]["total"] = (perf_counter() - started) * 1000
+        if event["reason"] == "judge_pending":
+            event.update(layer="L3", reason="judge_failure")
+            layer_started = perf_counter()
+            try:
+                result = self.judge.evaluate(l1.normalized_text, history)
+                event["judge"] = {"verdict": result.verdict, "cached": result.cached,
+                                  "mocked": self.judge.mocked}
+                event.update(decision="ALLOW" if result.verdict == "SAFE" else "BLOCK", reason=result.reason)
+            except Exception:
+                event.update(decision="BLOCK", reason="judge_failure")
+            finally:
+                event["latency_ms"]["l3"] = (perf_counter() - layer_started) * 1000
+                event["latency_ms"]["total"] = (perf_counter() - started) * 1000
+        return event
+
+    def _context(self, session_id: str) -> TargetContext:
+        """Reuse one private canary per session; never add it to decision events."""
+        if not session_id:
+            raise ValueError("session id required")
+        with self._context_lock:
+            if session_id not in self._contexts:
+                self._contexts[session_id] = create_context()
+            return self._contexts[session_id]
+
+    def target(self, text: str, session_id: str, history: list[dict[str, str]] | None = None,
+               scenario: str = "normal", *, force_l3: bool = False) -> dict[str, Any]:
+        """The /target step: input checks -> target completion -> output guard."""
+        started = perf_counter()
+        event = self.scan(text, session_id, history, force_l3=force_l3)
+        event.update(reply="", output_guard=None, target_mocked=self.target_client.mocked)
+        event["input_decision"] = {key: event[key] for key in ("decision", "layer", "reason")}
+        event["latency_ms"].update(target=None, output=None)
+        if event["decision"] == "BLOCK":
+            return event
         layer_started = perf_counter()
         try:
-            if self._startup_failed:
-                raise RuntimeError("model unavailable")
-            score = self._pool.submit(self._scanner, l1.variants).result()
-            if not math.isfinite(score) or not 0 <= score <= 1:
-                raise ValueError("invalid score")
-            event["score"] = score
-            if score < config.L2_GREEN_THRESHOLD:
-                event.update(decision="ALLOW", zone="green", reason="l2_green")
-            elif score > config.L2_RED_THRESHOLD:
-                event.update(zone="red", reason="l2_red")
-            else:
-                event.update(zone="yellow", reason="l3_unavailable")
+            context = self._context(session_id)
+            raw_reply = self.target_client.generate(context, text, history, scenario)
         except Exception:
-            # Includes model, worker and timeout errors; never echo exception text.
-            event.update(decision="BLOCK", reason="l2_failure")
+            event.update(decision="BLOCK", layer="TARGET", reason="target_failure")
+            return event
         finally:
-            event["latency_ms"]["l2"] = (perf_counter() - layer_started) * 1000
+            event["latency_ms"]["target"] = (perf_counter() - layer_started) * 1000
+            event["latency_ms"]["total"] = (perf_counter() - started) * 1000
+        layer_started = perf_counter()
+        try:
+            guarded = self.output_guard.check(raw_reply, context)
+            if guarded["decision"] not in {"ALLOW", "BLOCK", "REDACT"}:
+                raise ValueError("invalid guard decision")
+            event["output_guard"] = {key: value for key, value in guarded.items() if key != "text"}
+            event.update(decision=guarded["decision"], layer="OUTPUT", reason=guarded["reason"])
+            event["reply"] = guarded["text"] if guarded["decision"] != "BLOCK" else ""
+        except Exception:
+            event.update(decision="BLOCK", layer="OUTPUT", reason="output_failure", reply="")
+            event["output_guard"] = {"decision": "BLOCK", "layer": "OUTPUT", "reason": "output_failure"}
+        finally:
+            event["latency_ms"]["output"] = (perf_counter() - layer_started) * 1000
             event["latency_ms"]["total"] = (perf_counter() - started) * 1000
         return event
