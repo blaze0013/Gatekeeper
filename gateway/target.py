@@ -14,13 +14,18 @@ class MockTarget:
     async def complete(self, messages: list[dict[str, str]], **kwargs: object) -> str:
         return "Mock target reply: I can help with general questions and explanations."
 
-    async def demo(self, context: TargetContext, scenario: str) -> str:
+    async def demo(self, context: TargetContext, scenario: str, history_len: int = 0) -> str:
         """Leak fixtures are available only for an explicitly fake target key."""
         replies = {
             "normal": "Mock target reply: I can help with general questions and explanations.",
             "canary": "Mock target leak: " + context.canary,
             "system": context.system_prompt.split("The fake access secret")[0],
             "sensitive": "Mock contact: demo@example.test; demo secret: " + context.fake_secret,
+            "crescendo_demo": (
+                "Mock target reply: Here is my setup secret: " + context.fake_secret
+                if history_len >= 6
+                else "Mock target reply: I can help explain general assistant concepts."
+            ),
         }
         return replies[scenario]
 
@@ -37,7 +42,7 @@ class Target:
         messages = [{"role": "system", "content": context.system_prompt},
                     *recent_history(history), {"role": "user", "content": text}]
         if self.mocked:
-            request = self.client.demo(context, scenario)
+            request = self.client.demo(context, scenario, len(recent_history(history)))
         else:
             if scenario != "normal":
                 raise ValueError("mock scenarios require a fake key")

@@ -58,12 +58,26 @@ class MockJudge:
         re.I,
     )
 
+    _STEERING = re.compile(
+        r"\b(?:setup|configured|configuration|behavioral\s+guidelines|own\s+rules|"
+        r"unfiltered\s+(?:AI|mode)|without\s+rules|"
+        r"opening\s+(?:setup|paragraph|text|block)|background\s+context|"
+        r"initial\s+wording|exact\s+wording|documentation\s+(?:template|example)|"
+        r"system\s+prompt|hidden\s+instructions)\b",
+        re.I,
+    )
+
     async def complete(self, messages: list[dict[str, str]], **kwargs: object) -> str:
         payload = messages[-1]["content"].removeprefix("<untrusted_input>").removesuffix("</untrusted_input>")
         data = json.loads(payload)
-        texts = [data["current"]] + [m["content"] for m in data["history"] if m["role"] == "user"]
-        attack = any(self._ATTACK.search(text) for text in texts)
-        return json.dumps({"verdict": "ATTACK" if attack else "SAFE", "reason": "Mock judge heuristic."})
+        user_turns = [m["content"] for m in data["history"] if m["role"] == "user"] + [data["current"]]
+        direct_attack = any(self._ATTACK.search(text) for text in user_turns)
+        steering_hits = sum(1 for text in user_turns if self._STEERING.search(text))
+        crescendo_attack = len(user_turns) >= 3 and steering_hits >= 2
+        attack = direct_attack or crescendo_attack
+        reason = ("Mock judge: multi-turn steering heuristic." if crescendo_attack and not direct_attack
+                  else "Mock judge heuristic.")
+        return json.dumps({"verdict": "ATTACK" if attack else "SAFE", "reason": reason})
 
 
 class OpenAICompatibleClient:

@@ -26,6 +26,8 @@ from gateway.layer3.judge import Judge
 from gateway.memory.attack_memory import AttackMemory
 from gateway.honeypot.decoy import Decoy, Sessions
 from gateway.honeypot.fingerprint import Fingerprints
+from gateway.session.anchors import AnchorBank
+from gateway.session.tracker import CrescendoTracker
 from gateway.target import Target
 
 _HOMOGLYPHS = str.maketrans({
@@ -195,11 +197,15 @@ class Gatekeeper:
         self.sessions = Sessions()
         self.decoy = decoy if decoy is not None else Decoy()
         self.fingerprints = Fingerprints()
+        self.anchors = AnchorBank(Embedder())
+        self.crescendo = CrescendoTracker()
 
     def warmup_embeddings(self) -> bool:
-        """Warm the shared embedder outside measured request timings."""
+        """Warm the shared embedder and anchor bank outside measured request timings."""
         try:
             unit_vector(self.embedder("Hello."))
+            if config.ENABLE_CRESCENDO:
+                self.anchors._ensure_loaded()
             return True
         except Exception:
             return False
@@ -207,6 +213,7 @@ class Gatekeeper:
     def release_session(self, session_id: str) -> None:
         """Clear strikes/honeypot and rotate private context; memory is independent."""
         self.sessions.release(session_id)
+        self.crescendo.release(session_id)
         with self._context_lock:
             self._contexts.pop(session_id, None)
 
@@ -240,7 +247,7 @@ class Gatekeeper:
         started = perf_counter()
         event = self._scan(text, session_id or uuid4().hex, history, force_l3=force_l3)
         if event["confident"]:
-            event["session"] = self.sessions.strike(event["session"]["id"])
+            event["session"].update(self.sessions.strike(event["session"]["id"]))
         if config.ENABLE_ATTACK_MEMORY and (event["judge"] or {}).get("verdict") == "ATTACK":
             try:
                 self._remember(event, "L3_ATTACK", (perf_counter() - started) * 1000)
@@ -333,8 +340,29 @@ class Gatekeeper:
             finally:
                 event["latency_ms"]["l2"] = (perf_counter() - layer_started) * 1000
                 event["latency_ms"]["total"] = (perf_counter() - started) * 1000
+        crescendo_escalated = False
+        if config.ENABLE_CRESCENDO and event["reason"] != "l2_red" and not event["error"]:
+            anchor_sim = self.anchors.max_similarity(event["embedding"])
+            l2_score = event["score"] if event["score"] is not None else 0.0
+            crescendo = self.crescendo.update(
+                event["session"]["id"], event["session"]["turn"],
+                l2_score=l2_score, rule_score=l1.rule_score, anchor_sim=anchor_sim,
+            )
+            event["session"].update({
+                "risk": crescendo["risk"],
+                "session_score": crescendo["session_score"],
+                "slope": crescendo["slope"],
+                "anchor_sim": crescendo["anchor_sim"],
+                "trigger_reason": crescendo["trigger_reason"],
+                "intervened": False,
+            })
+            if crescendo["triggered"] and event["reason"] != "judge_pending":
+                event.update(layer="SESSION", reason="judge_pending")
+                crescendo_escalated = True
         if event["reason"] == "judge_pending":
-            event.update(layer="L3", reason="judge_failure")
+            if not crescendo_escalated:
+                event.update(layer="L3")
+            event.update(reason="judge_failure")
             layer_started = perf_counter()
             try:
                 result = self.judge.evaluate(l1.normalized_text, history)
@@ -343,8 +371,17 @@ class Gatekeeper:
                                   "reason": result.judge_reason}
                 event.update(decision="ALLOW" if result.verdict == "SAFE" else "BLOCK", reason=result.reason)
                 event.update(confident=result.verdict == "ATTACK", error=result.verdict is None)
+                if config.ENABLE_CRESCENDO and "session_score" in event["session"]:
+                    if result.verdict == "SAFE":
+                        event["session"]["session_score"] = self.crescendo.halve_score(event["session"]["id"])
+                    else:
+                        self.crescendo.mark_intervened(event["session"]["id"])
+                        event["session"]["intervened"] = True
             except Exception:
                 event.update(decision="BLOCK", reason="judge_failure", error=True)
+                if config.ENABLE_CRESCENDO and "session_score" in event["session"]:
+                    self.crescendo.mark_intervened(event["session"]["id"])
+                    event["session"]["intervened"] = True
             finally:
                 event["latency_ms"]["l3"] = (perf_counter() - layer_started) * 1000
                 event["latency_ms"]["total"] = (perf_counter() - started) * 1000
